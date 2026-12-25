@@ -5,3 +5,6 @@ node_modules/
 token-store.json
 npm-debug.log*
 .DS_Store
+drafts.json
+meta.json
+images/

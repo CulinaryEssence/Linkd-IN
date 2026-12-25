@@ -8,6 +8,7 @@ const fetch = require('node-fetch');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { mount: mountToday, escapeCommentary } = require('./today');
 
 const app = express();
 app.use(express.json({ limit: '10mb' }));
@@ -49,7 +50,8 @@ function writeJSON(file, data) {
 // survives Render redeploys; local JSON files remain as a fallback.
 const REDIS_URL = process.env.REDIS_URL;
 let redis = null;
-const cache = { drafts: null, token: null };
+const cache = { drafts: null, token: null, meta: null };
+const META_FILE = path.join(__dirname, 'meta.json');
 
 async function initStorage() {
   if (REDIS_URL) {
@@ -62,6 +64,8 @@ async function initStorage() {
       const t = await redis.get('lp:token');
       cache.drafts = d ? JSON.parse(d) : null;
       cache.token = t ? JSON.parse(t) : null;
+      const mt = await redis.get('lp:meta');
+      cache.meta = mt ? JSON.parse(mt) : null;
       console.log('Storage: Redis connected');
     } catch (e) {
       console.error('Redis unavailable, using local files only:', e.message);
@@ -79,6 +83,8 @@ function persist(key, file, value) {
   try { writeJSON(file, value); } catch (e) { /* read-only disk is fine when Redis is used */ }
   if (redis) redis.set(key, JSON.stringify(value)).catch(e => console.error('redis write failed:', e.message));
 }
+function getMeta() { return cache.meta || (cache.meta = readJSON(META_FILE, {})); }
+function saveMeta(m) { cache.meta = m; persist('lp:meta', META_FILE, m); }
 function getToken() { return cache.token; }
 function saveToken(token) { cache.token = token; persist('lp:token', TOKEN_FILE, token); }
 function getDrafts() { return cache.drafts || []; }
@@ -152,7 +158,7 @@ app.post('/login', (req, res) => {
     loginFails.delete(ip);
     const secure = req.secure || req.headers['x-forwarded-proto'] === 'https';
     res.setHeader('Set-Cookie', `lp_session=${makeSession()}; Path=/; HttpOnly; SameSite=${secure ? 'None' : 'Lax'}; Max-Age=${SESSION_DAYS * 86400}${secure ? '; Secure' : ''}`);
-    return res.redirect('/');
+    return res.redirect('/today');
   }
   rec.n++; loginFails.set(ip, rec);
   return res.status(401).send(loginPage('Wrong password.'));
@@ -345,7 +351,7 @@ async function formatLinkedInPost(rawInput) {
 }
 
 // ---------- OAuth Routes ----------
-app.get('/auth/linkedin', (req, res) => {
+app.get('/auth/linkedin', requireDashboardAuth, (req, res) => {
   const state = crypto.randomBytes(16).toString('hex');
   const scope = encodeURIComponent('openid profile w_member_social');
   const url = `https://www.linkedin.com/oauth/v2/authorization` +
@@ -357,7 +363,7 @@ app.get('/auth/linkedin', (req, res) => {
   res.redirect(url);
 });
 
-app.get('/auth/linkedin/callback', async (req, res) => {
+app.get('/auth/linkedin/callback', requireDashboardAuth, async (req, res) => {
   const { code, error, error_description } = req.query;
   if (error) return res.status(400).send(`LinkedIn auth failed: ${error_description || error}`);
 
@@ -392,9 +398,9 @@ app.get('/auth/linkedin/callback', async (req, res) => {
     });
 
     res.send(`
-      <h2>Connected ✓</h2>
+      <h2>Connected</h2>
       <p>LinkedIn account <strong>${me.name || ''}</strong> is authorized.</p>
-      <p><a href="/">Return to Dashboard</a></p>
+      <p><a href="/today">Back to today's post</a></p>
     `);
   } catch (e) {
     res.status(500).send('OAuth exchange error: ' + e.message);
@@ -484,11 +490,10 @@ app.post('/api/admin/upgrade-all-posts', requireDashboardAuth, async (req, res) 
 // POST /api/admin/import-posts  body (optional): { "startDate": "YYYY-MM-DD" }
 // Loads every post in posts/culinary_essence_100_days.md as a pending draft, text kept exactly as written.
 // Safe to re-run: days already imported are skipped. Nothing posts without "Approve & Post".
-app.post('/api/admin/import-posts', requireDashboardAuth, (req, res) => {
-  try {
+function importSeries(startDate) {
     const src = fs.readFileSync(path.join(__dirname, 'posts', 'culinary_essence_100_days.md'), 'utf8');
     const blocks = src.split(/^(?=## Day )/m).map(b => b.trim().replace(/\n---\s*$/, '').trim()).filter(b => /^## Day /.test(b));
-    const start = req.body && req.body.startDate ? new Date(req.body.startDate + 'T09:00:00+04:00') : null;
+    const start = startDate ? new Date(startDate + 'T09:00:00+04:00') : null;
     const drafts = getDrafts();
     const existing = new Set(drafts.map(d => d.day).filter(Boolean));
     const added = [];
@@ -516,11 +521,11 @@ app.post('/api/admin/import-posts', requireDashboardAuth, (req, res) => {
 
     added.sort((a, b) => b.order - a.order).forEach(d => drafts.unshift(d));
     saveDrafts(drafts);
-    res.json({ success: true, imported: added.length, skipped: blocks.length - added.length });
-  } catch (e) {
-    console.error('Import failed:', e);
-    res.status(500).json({ error: e.message });
-  }
+    return { success: true, imported: added.length, skipped: blocks.length - added.length };
+}
+app.post('/api/admin/import-posts', requireDashboardAuth, (req, res) => {
+  try { res.json(importSeries(req.body && req.body.startDate)); }
+  catch (e) { console.error('Import failed:', e); res.status(500).json({ error: e.message }); }
 });
 
 // ---------- AI Image Generation (from draft text) ----------
@@ -575,7 +580,7 @@ async function cfImage(prompt) {
 app.get('/images/:file', requireDashboardAuth, async (req, res) => {
   const buf = await loadImageBuffer(req.params.file);
   if (!buf) return res.status(404).end();
-  res.type('png').send(buf);
+  res.type(buf[0] === 0xff ? 'jpeg' : 'png').send(buf);
 });
 
 app.post('/api/drafts/:id/visual-prompt', requireDashboardAuth, async (req, res) => {
@@ -609,12 +614,7 @@ app.post('/api/drafts/:id/upload-image', requireDashboardAuth, express.json({ li
   res.json({ ok: true, imageUrl: draft.imageUrl });
 });
 
-app.post('/api/drafts/:id/check-image', requireDashboardAuth, async (req, res) => {
-  const drafts = getDrafts();
-  const draft = drafts.find(d => d.id === req.params.id);
-  if (!draft || !draft.imageUrl) return res.status(400).json({ error: 'Attach an image first.' });
-  if (!process.env.GEMINI_API_KEY) return res.status(400).json({ error: 'GEMINI_API_KEY is needed for the image check.' });
-  try {
+async function checkDraftImage(draft) {
     const buf = await loadImageBuffer(draft.imageUrl.split('/').pop());
     if (!buf) throw new Error('Image file not found.');
     const facts = draft.facts || { lesson: draft.text.slice(0, 300) };
@@ -623,12 +623,19 @@ app.post('/api/drafts/:id/check-image', requireDashboardAuth, async (req, res) =
       systemInstruction: { parts: [{ text: 'You are a strict food-photography QA reviewer for a professional culinary brand. Judge whether the image teaches the post correctly. Reply ONLY as JSON: {"verdict":"PASS or FAIL","issues":["specific problem..."],"stronger_prompt":"a corrected image prompt: one subject per state, positive wording only, strong colour anchors, or empty string if PASS"}. Check: (1) is each required subject clearly the right food, not a look-alike; (2) does each state show the required appearance with sufficient strength (for example, oxidised flesh must be clearly dark brown, not fresh-looking); (3) does it look like a real natural photograph, not AI-generated (plastic sheen, smooth textures, warped shapes, invented text); (4) any text in the image must be correct English.' }] },
       contents: [{ role: 'user', parts: [
         { text: 'POST:\n' + draft.text.slice(0, 2500) + '\n\nREQUIRED FACTS:\n' + JSON.stringify(facts) },
-        { inlineData: { mimeType: 'image/png', data: buf.toString('base64') } }
+        { inlineData: { mimeType: buf[0] === 0xff ? 'image/jpeg' : 'image/png', data: buf.toString('base64') } }
       ] }]
     });
     const parts = (data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [];
-    const result = parseJson(parts.map(x => x.text || '').join(''));
-    res.json(result);
+    return parseJson(parts.map(x => x.text || '').join(''));
+}
+app.post('/api/drafts/:id/check-image', requireDashboardAuth, async (req, res) => {
+  const drafts = getDrafts();
+  const draft = drafts.find(d => d.id === req.params.id);
+  if (!draft || !draft.imageUrl) return res.status(400).json({ error: 'Attach an image first.' });
+  if (!process.env.GEMINI_API_KEY) return res.status(400).json({ error: 'GEMINI_API_KEY is needed for the image check.' });
+  try {
+    res.json(await checkDraftImage(draft));
   } catch (e) {
     res.status(502).json({ error: e.message });
   }
@@ -690,7 +697,7 @@ async function uploadImageToLinkedIn(imageUrl, accessToken, personUrn) {
     headers: {
       Authorization: `Bearer ${accessToken}`,
       'Content-Type': 'application/json',
-      'LinkedIn-Version': '202504',
+      'LinkedIn-Version': process.env.LINKEDIN_VERSION || '202609',
       'X-Restli-Protocol-Version': '2.0.0'
     },
     body: JSON.stringify({ initializeUploadRequest: { owner: personUrn } })
@@ -734,7 +741,7 @@ app.post('/api/drafts/:id/post', requireDashboardAuth, async (req, res) => {
 
     const postBody = {
       author: token.person_urn,
-      commentary: draft.text,
+      commentary: escapeCommentary(draft.text),
       visibility: 'PUBLIC',
       distribution: { feedDistribution: 'MAIN_FEED', targetEntities: [], thirdPartyDistributionChannels: [] },
       lifecycleState: 'PUBLISHED',
@@ -747,7 +754,7 @@ app.post('/api/drafts/:id/post', requireDashboardAuth, async (req, res) => {
       headers: {
         Authorization: `Bearer ${token.access_token}`,
         'Content-Type': 'application/json',
-        'LinkedIn-Version': '202504',
+        'LinkedIn-Version': process.env.LINKEDIN_VERSION || '202609',
         'X-Restli-Protocol-Version': '2.0.0'
       },
       body: JSON.stringify(postBody)
@@ -821,6 +828,7 @@ app.get('/', requireDashboardAuth, (req, res) => {
     </head>
     <body>
       <h1>LinkedIn Poster</h1>
+      <p><a href="/today">Open today's post</a></p>
       <div class="status ${token ? 'connected' : 'not-connected'}">
         ${token ? `Connected as <strong>${token.name || 'your LinkedIn account'}</strong>` : `Not connected — <a href="/auth/linkedin">connect LinkedIn</a> first.`}
       </div>
@@ -957,6 +965,11 @@ app.get('/', requireDashboardAuth, (req, res) => {
 function escapeHtml(str) {
   return String(str).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
+
+mountToday(app, {
+  auth: requireDashboardAuth, fetch, getDrafts, saveDrafts, getToken, importSeries, createVisualPrompt,
+  naturalStyle: NATURAL_PHOTO_STYLE, saveImage: saveImageBuffer, loadImage: loadImageBuffer, checkImage: checkDraftImage, getMeta, saveMeta
+});
 
 initStorage().then(() => {
   app.listen(PORT, () => {
